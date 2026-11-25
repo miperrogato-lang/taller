@@ -30,6 +30,7 @@
   .scroll{flex:1;overflow-y:auto;padding:22px 20px 30px}
   .screen{display:none} .screen.on{display:block;animation:f .16s ease}
   @keyframes f{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  @keyframes spin{to{transform:rotate(360deg)}}
 
   h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--gray);font-weight:800;margin:0 0 12px}
   h2.step::before{content:attr(data-n);display:inline-grid;place-items:center;width:22px;height:22px;background:var(--amber);color:var(--ink);border-radius:50%;font-size:12px;font-weight:800;margin-right:9px;vertical-align:middle}
@@ -1268,7 +1269,22 @@ function renderConfirm(){
   $('#cNum').textContent='#'+cur.numero+(cur.compartido?' · compartido':'')+(cur.editId?' · editando':'');
 }
 $('#btnBack').onclick=()=>show('scBuild',false);
-$('#btnConfirm').onclick=()=>{const ped=cur;if(ped&&ped.editId){guardarEdicion(ped);return;}sesion.pedidos.push(ped);refreshHome();toastMsg('✓ Pedido confirmado');cur=null;draft=null;scStack.length=0;scStack.push('scHome');show('scHome',false);savePedido(ped);};
+$('#btnConfirm').onclick=async()=>{
+  const ped=cur;
+  if(ped&&ped.editId){guardarEdicion(ped);return;}
+  const btn=$('#btnConfirm');
+  if(btn.disabled)return;          // evita el doble toque
+  btn.disabled=true;
+  bloquear('Guardando pedido…');
+  let info=null;
+  try{info=await savePedido(ped);}
+  catch(e){console.error('confirmar',e);toastMsg('⚠ Error al guardar, revisá el pedido');}
+  finally{desbloquear();btn.disabled=false;}
+  sesion.pedidos.push(ped);refreshHome();
+  cur=null;draft=null;scStack.length=0;scStack.push('scHome');show('scHome',false);
+  if(info)mostrarResultadoStock(info,ped.numero);
+  else toastMsg('✓ Pedido confirmado');
+};
 
 /* ── trabajos del día ── */
 $('#pedHoyBtn').onclick=()=>{buildPedidos();show('scPedidos');};
@@ -1361,8 +1377,14 @@ async function deletePedido(i){
   let lineasDel=[];
   if(db&&p.id){try{const {data:lv}=await db.from('est_lineas').select('producto,medida,color_bolsa,cantidad').eq('pedido_id',p.id);lineasDel=(lv||[]).map(l=>({prod:l.producto,med:l.medida,bolsa:l.color_bolsa,qty:l.cantidad}));}catch(e){}}
   if(db&&p.id){try{const {error}=await db.from('est_pedidos').delete().eq('id',p.id);if(error)throw error;}catch(err){console.error('deletePedido',err);toastMsg('⚠ No se pudo borrar en la nube');}}
-  if(lineasDel.length)aplicarStockPedido(lineasDel,[],p.numero).then(info=>mostrarResultadoStock(info,p.numero));  // devuelve al stock
+  let infoDel=null;
+  if(lineasDel.length){
+    bloquear('Devolviendo al stock…');
+    try{infoDel=await aplicarStockPedido(lineasDel,[],p.numero);}   // se espera
+    finally{desbloquear();}
+  }
   sesion.pedidos.splice(i,1);refreshHome();renderAdmin();
+  if(infoDel)mostrarResultadoStock(infoDel,p.numero);
 }
 
 /* ── buscar pedido ── */
@@ -1393,6 +1415,7 @@ async function guardarEdicion(ped){
   let multi=false;
   try{const {data:cs}=await db.from('est_pedidos').select('id').eq('numero',String(ped.numero));multi=(cs||[]).length>1;}catch(e){}
   if(!confirm('¿Guardar cambios en el pedido #'+ped.numero+'?'+(multi?'\n\n⚠️ Este número tiene varias cargas registradas. Se edita SOLO esta; las demás no se tocan.':'')))return;
+  bloquear('Guardando cambios…');
   try{
     let lineasViejas=[];
     try{const {data:lv}=await db.from('est_lineas').select('producto,medida,color_bolsa,cantidad').eq('pedido_id',ped.editId);lineasViejas=(lv||[]).map(l=>({prod:l.producto,med:l.medida,bolsa:l.color_bolsa,qty:l.cantidad}));}catch(e){}
@@ -1403,11 +1426,14 @@ async function guardarEdicion(ped){
     if(rows.length)await db.from('est_lineas').insert(rows);
     await dbInsert('auditoria',{id:uuid(),entidad:'pedido',entidad_id:String(ped.numero),accion:'modificar',detalle:{antes:ped._orig,despues:snapshotPed(ped),impresiones},usuario:adminWho||'admin'});
     await upsertOrden(ped);
-    aplicarStockPedido(lineasViejas,ped.lineas,ped.numero).then(info=>mostrarResultadoStock(info,ped.numero));  // ajusta stock por diferencia
-    toastMsg('✓ Pedido actualizado correctamente');
+    bloqTexto('Actualizando stock…');
+    const infoEd=await aplicarStockPedido(lineasViejas,ped.lineas,ped.numero);   // se espera
+    desbloquear();
     const num=ped.numero;cur=null;draft=null;
     scStack.length=0;scStack.push('scHome');show('scBuscar',false);buscarPedido(num);
+    if(infoEd)mostrarResultadoStock(infoEd,num);else toastMsg('✓ Pedido actualizado correctamente');
   }catch(e){console.error('editar pedido',e);toastMsg('⚠ No se pudo guardar la edición');}
+  finally{desbloquear();}
 }
 async function buscarPedido(n){
   $('#buscarField').className='pedidoField set';$('#buscarVal').textContent='#'+n;
@@ -2880,6 +2906,21 @@ async function renderPuntos(){
 }
 
 /* ── Supabase: guardar y cargar ── */
+/* Bloqueo mientras se guarda: impide salir de la pantalla antes de que
+   termine el descuento de stock. Esa salida anticipada fue lo que hizo
+   perder el descuento del pedido #4933. */
+let _ovBloq=null;
+function bloquear(txt){
+  if(_ovBloq)_ovBloq.remove();
+  _ovBloq=document.createElement('div');
+  _ovBloq.style.cssText='position:fixed;inset:0;background:rgba(15,23,42,.75);z-index:99998;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px;color:#fff;font-weight:800;font-size:16px;text-align:center;padding:24px';
+  _ovBloq.innerHTML='<div style="width:44px;height:44px;border:4px solid rgba(255,255,255,.25);border-top-color:#fff;border-radius:50%;animation:spin .9s linear infinite"></div><div class="bloqTxt"></div><div style="font-size:12px;font-weight:400;opacity:.75">No cierres ni toques atrás</div>';
+  _ovBloq.querySelector('.bloqTxt').textContent=txt;
+  document.body.appendChild(_ovBloq);
+}
+function bloqTexto(t){const e=_ovBloq&&_ovBloq.querySelector('.bloqTxt');if(e)e.textContent=t;}
+function desbloquear(){if(_ovBloq){_ovBloq.remove();_ovBloq=null;}}
+
 function toastMsg(txt){const t=$('#toast');t.textContent=txt;t.classList.add('on');setTimeout(()=>t.classList.remove('on'),2200);}
 async function savePedido(ped){
   if(!db)return;
@@ -2888,7 +2929,8 @@ async function savePedido(ped){
   const rows=ped.lineas.map(l=>({id:uuid(),pedido_id:pedId,producto:l.prod,medida:(l.asaNegra?l.med+' negras':l.med),color_bolsa:l.bolsa,tinta:l.tinta,tinta2:l.tinta2,tipo_tinta:l.tipo,caras:l.caras,colores:l.colores,cantidad:l.qty,puntos:puntosLinea(l.prod,l.med,l.qty||0,l)}));
   if(rows.length)await dbInsert('est_lineas',rows);
   upsertOrden(ped);
-  aplicarStockPedido([],ped.lineas,ped.numero).then(info=>mostrarResultadoStock(info,ped.numero));  // descuenta del stock
+  bloqTexto('Actualizando stock…');
+  return await aplicarStockPedido([],ped.lineas,ped.numero);   // se espera: si no, se pierde
 }
 // ── DESCUENTO DE STOCK POR PEDIDO (poli y e-commerce) ───────────────────────
 // Trabaja por diferencias: cargar descuenta, editar ajusta la diferencia, borrar devuelve.
@@ -2938,12 +2980,38 @@ async function aplicarStockPedido(lineasViejas,lineasNuevas,refPedido){
     for(const id of ids){
       const delta=(v.res[id]||0)-(n.res[id]||0);
       if(delta===0)continue;
-      const {data,error}=await dbStock.rpc('bolsas_mov_pedido',{p_producto_id:Number(id),p_delta:delta,p_nota:'Pedido #'+refPedido});
-      if(error){console.error('mov_pedido',error);err.push({nombre:nombres[id]||id,msg:error.message});}
+      // Un reintento: una caída momentánea de red no puede costar un descuento.
+      let data=null,error=null;
+      for(let intento=0;intento<2;intento++){
+        const r=await dbStock.rpc('bolsas_mov_pedido',{p_producto_id:Number(id),p_delta:delta,p_nota:'Pedido #'+refPedido});
+        data=r.data;error=r.error;
+        if(!error)break;
+        if(intento===0)await new Promise(res=>setTimeout(res,900));
+      }
+      if(error){console.error('mov_pedido',error);err.push({nombre:nombres[id]||id,delta,msg:error.message});}
       else ok.push({nombre:nombres[id]||id,delta,nuevo:Number(data)});
     }
+    // Queda asentado SIEMPRE, salga bien o mal. Sin esto, un descuento perdido
+    // es invisible para siempre (fue lo que pasó con el #4933).
+    registrarMovStock(refPedido,ok,err,n.noEnc);
     return {ok,err,noEnc:n.noEnc};
   }catch(e){console.error('aplicarStockPedido',e);return {ok:[],err:[{nombre:'',msg:String(e)}],noEnc:[]};}
+}
+// Deja constancia en auditoria de cada intento de mover stock.
+async function registrarMovStock(refPedido,ok,err,noEnc){
+  try{
+    if(!ok.length&&!err.length&&!(noEnc||[]).length)return;
+    await dbInsert('auditoria',{
+      id:uuid(),entidad:'stock',entidad_id:String(refPedido),
+      accion:(err.length||(noEnc||[]).length)?'descuento_con_fallas':'descuento_ok',
+      detalle:{
+        ok:ok.map(r=>({producto:r.nombre,delta:r.delta,quedan:r.nuevo})),
+        fallaron:err.map(e=>({producto:e.nombre,delta:e.delta,error:e.msg})),
+        sin_catalogo:noEnc||[]
+      },
+      usuario:(typeof sesion!=='undefined'&&sesion&&sesion.who)||adminWho||'sistema'
+    });
+  }catch(e){console.error('registrarMovStock',e);}
 }
 function mostrarResultadoStock(info,refPedido){
   if(!info||(!info.ok.length&&!info.err.length&&!(info.noEnc||[]).length))return;
@@ -2954,7 +3022,8 @@ function mostrarResultadoStock(info,refPedido){
   ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px';
   ov.innerHTML=`<div style="background:#fff;border-radius:14px;padding:20px;max-width:520px;width:100%;max-height:80vh;overflow:auto;box-shadow:0 10px 40px rgba(0,0,0,.3)">
     <div style="font-weight:700;font-size:16px;margin-bottom:2px">📦 Stock actualizado — Pedido #${refPedido}</div>
-    <div style="font-size:12px;color:#888;margin-bottom:12px">Poli y e-commerce. El stock ya se ajustó solo.</div>
+    <div style="font-size:12px;color:#888;margin-bottom:12px">El stock ya se ajustó solo.</div>
+    ${(info.err||[]).length||(info.noEnc||[]).length?'<div style="background:#fef2f2;border-left:3px solid #b91c1c;padding:9px 11px;border-radius:7px;margin-bottom:10px;font-size:13px;color:#7f1d1d"><b>⚠️ Hay líneas que NO se descontaron.</b><br>Anotá cuáles y corregilas a mano en el stock. Esto quedó registrado.</div>':''}
     ${okRows}${noRows}${errRows}
     <button style="margin-top:16px;width:100%;padding:12px;border:0;border-radius:10px;background:#17202a;color:#fff;font-weight:700;cursor:pointer">Entendido</button>
   </div>`;
