@@ -1093,11 +1093,15 @@ $('#startBtn').onclick=()=>{cur={operario:null,numero:null,compartido:false,prev
 let fichajes={};
 // Trae los fichajes de HOY desde la nube y reconstruye el estado. Reutilizable:
 // se llama al iniciar, al abrir la pantalla de Fichaje y al abrir el panel admin.
+// Fecha del día según el reloj de la tablet. No pasa por hora universal:
+// si no, un fichaje de la noche cae en el día siguiente.
+function hoyISOLocal(){const t=new Date();return t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0');}
+let fichajesFecha=null;   // a qué día pertenece lo que hay en memoria
 async function loadFichajesHoy(){
   if(!db)return;
   try{
-    const t=new Date();
-    const todayISO=new Date(t.getFullYear(),t.getMonth(),t.getDate()).toISOString().slice(0,10);
+    const todayISO=hoyISOLocal();
+    fichajesFecha=todayISO;
     const {data:fs}=await db.from('est_fichajes').select('*').eq('fecha',todayISO).order('created_at',{ascending:true});
     if(fs){fichajes={};fs.forEach(e=>{const f=fichajes[e.operario]||{estado:'afuera',desde:null,eventos:[]};if(e.tipo==='entrada'){f.estado='adentro';f.desde=e.hora;}else{f.estado='afuera';f.desde=null;}f.eventos.push({tipo:e.tipo,hhmm:e.hora});fichajes[e.operario]=f;});}
   }catch(e){console.error('loadFichajesHoy',e);}
@@ -1105,9 +1109,42 @@ async function loadFichajesHoy(){
 function hmStr(o){return String(o.h).padStart(2,'0')+':'+String(o.m).padStart(2,'0');}
 function refreshFich(){const a=Object.values(fichajes).filter(f=>f.estado==='adentro').length;const c=$('#fichCount');if(c)c.textContent=a+' fichados';}
 $('#fichBtn').onclick=async()=>{show('scFichaje');buildFich();await loadFichajesHoy();buildFich();refreshFich();};
+// La tablet del taller queda prendida toda la noche. Cada vez que vuelve a usarse,
+// o cada 5 minutos con la pantalla de fichaje abierta, se revisa si cambió el día.
+async function revisarCambioDia(){
+  if(!db||fichajesFecha===null)return;
+  if(fichajesFecha===hoyISOLocal())return;
+  await loadFichajesHoy();
+  const sc=$('#scFichaje');
+  if(sc&&sc.classList.contains('on')){buildFich();refreshFich();}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)revisarCambioDia();});
+setInterval(revisarCambioDia,300000);
 $('#stockBtn').onclick=()=>{window.open('https://stock-silk-chi-22.vercel.app','_blank');};
 function buildFich(){const g=$('#fichGrid');g.innerHTML='';EQUIPO_LIQ.forEach(n=>{const f=fichajes[n];const dentro=f&&f.estado==='adentro';const b=document.createElement('button');b.className='tile fichtile'+(dentro?' in':'');b.innerHTML=dentro?`${n}<small>adentro · ${f.desde}</small>`:`${n}<small>tocar para entrar</small>`;b.onclick=()=>toggleFich(n);g.appendChild(b);});}
-function toggleFich(n){const d=new Date();const now={h:d.getHours(),m:d.getMinutes()};let f=fichajes[n]||{estado:'afuera',desde:null,eventos:[]};let tipo,hora;if(f.estado!=='adentro'){hora=hmStr(now);tipo='entrada';f.estado='adentro';f.desde=hora;f.eventos.push({tipo,hhmm:hora});}else{hora=hmStr(now);tipo='salida';f.estado='afuera';f.eventos.push({tipo,hhmm:hora});f.desde=null;}fichajes[n]=f;buildFich();refreshFich();saveFichaje(n,tipo,hora);}
+let fichOcupado=false;
+async function toggleFich(n){
+  if(fichOcupado)return;                       // evita el doble toque
+  // Si la pantalla quedó abierta de un día para el otro, lo que hay en memoria
+  // es de ayer. Sin esto, el primer toque de la mañana marca SALIDA en vez de
+  // entrada, porque el operario todavía figura "adentro" de la jornada anterior.
+  if(fichajesFecha!==hoyISOLocal()){await loadFichajesHoy();buildFich();refreshFich();}
+  const f=fichajes[n]||{estado:'afuera',desde:null,eventos:[]};
+  const d=new Date();
+  const hora=hmStr({h:d.getHours(),m:d.getMinutes()});
+  const tipo=(f.estado!=='adentro')?'entrada':'salida';
+  fichOcupado=true;
+  let r=null;
+  try{r=await saveFichaje(n,tipo,hora);}            // primero se guarda
+  catch(e){console.error('toggleFich',e);}
+  finally{fichOcupado=false;}
+  if(r&&r.fallo){toastMsg('⚠ No se pudo fichar a '+n+'. Probá de nuevo.');return;}
+  if(tipo==='entrada'){f.estado='adentro';f.desde=hora;}else{f.estado='afuera';f.desde=null;}
+  f.eventos.push({tipo,hhmm:hora});
+  fichajes[n]=f;buildFich();refreshFich();
+  const et=(tipo==='entrada')?'ENTRADA':'SALIDA';
+  toastMsg((r&&r.offline?'⏳ ':'✓ ')+n+' · '+et+' '+hora+(r&&r.offline?' · se sincroniza al volver internet':''));
+}
 
 /* ── operarios ── */
 function tile(txt,cls){const b=document.createElement('button');b.className='tile '+(cls||'');b.textContent=txt;return b;}
@@ -3805,7 +3842,13 @@ async function upsertOrden(ped){
     else await db.from('est_ordenes').insert({numero,total_bolsas,total_colores,estado});
   }catch(e){console.error('upsertOrden',e);}
 }
-async function saveFichaje(operario,tipo,hora){if(!db)return;await dbInsert('est_fichajes',{id:uuid(),operario,tipo,hora});}
+async function saveFichaje(operario,tipo,hora){
+  if(!db)return {fallo:true};
+  // La fecha va explícita. Antes no se mandaba y la ponía la base al escribir:
+  // si el fichaje salía de la cola de offline horas después, quedaba en el día equivocado.
+  const r=await dbInsert('est_fichajes',{id:uuid(),operario,tipo,hora,fecha:hoyISOLocal()});
+  return r||{};
+}
 async function loadData(){
   if(!db)return;
   try{
